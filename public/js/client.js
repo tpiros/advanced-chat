@@ -1,413 +1,460 @@
-/* HTML5 magic
-- GeoLocation
-- WebSpeech
-*/
+import { io } from '/socket.io/socket.io.esm.min.js';
+import { createDictation } from './speech.js';
 
-//WebSpeech API
-var final_transcript = '';
-var recognizing = false;
-var last10messages = []; //to be populated later
+const $ = (id) => document.getElementById(id);
+const socket = io();
 
-if (!('webkitSpeechRecognition' in window)) {
-  console.log("webkitSpeechRecognition is not available");
-} else {
-  var recognition = new webkitSpeechRecognition();
-  recognition.continuous = true;
-  recognition.interimResults = true;
+/** Text always goes in through textContent or append, so a message can never become HTML. */
+function el(tag, props = {}, ...children) {
+  const node = Object.assign(document.createElement(tag), props);
+  node.append(...children.filter((child) => child !== null));
+  return node;
+}
 
-  recognition.onstart = function() {
-    recognizing = true;
-  };
+const timeZone = Intl.DateTimeFormat().resolvedOptions().timeZone;
+const clock = (ms, zone) => new Date(ms).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', timeZone: zone });
 
-  recognition.onresult = function(event) {
-    var interim_transcript = '';
-    for (var i = event.resultIndex; i < event.results.length; ++i) {
-      if (event.results[i].isFinal) {
-        final_transcript += event.results[i][0].transcript;
-        $('#msg').addClass("final");
-        $('#msg').removeClass("interim");
-      } else {
-        interim_transcript += event.results[i][0].transcript;
-        $("#msg").val(interim_transcript);
-        $('#msg').addClass("interim");
-        $('#msg').removeClass("final");
-      }
+/* State */
+let me = null;
+let agentName = null;
+let lobbyId = null;
+let people = [];
+let rooms = [];
+let currentId = null;
+let whisperTo = null;
+/** Room id to { lines, unread, typing }. Only rooms we have joined are in here. */
+const joined = new Map();
+/** Agent replies still being written, by reply id. */
+const replies = new Map();
+
+const request = (event, input = {}) =>
+  new Promise((resolve) => {
+    socket.timeout(10_000).emit(event, input, (error, result) => {
+      resolve(error ? { ok: false, error: 'The server did not answer. Try again.' } : result);
+    });
+  });
+
+const currentRoom = () => rooms.find((room) => room.id === currentId);
+const showError = (text = '') => ($('send-error').textContent = text);
+
+/* Joining */
+const saved = {
+  get: (key) => { try { return localStorage.getItem(key); } catch { return null; } },
+  set: (key, value) => { try { localStorage.setItem(key, value); } catch { /* Private mode. We just forget them. */ } },
+};
+$('name').value = saved.get('name') ?? '';
+$('name').focus();
+
+async function join(name) {
+  const mobile = navigator.userAgentData?.mobile ?? /Android|iPhone|iPad|Mobile/i.test(navigator.userAgent);
+  const result = await request('join', { name, token: saved.get('token') ?? undefined, mobile, timeZone });
+  if (!result.ok) return result;
+  ({ me, agentName, lobbyId } = result);
+  saved.set('token', result.token);
+  saved.set('name', me.name);
+  return result;
+}
+
+$('join-form').addEventListener('submit', async (event) => {
+  event.preventDefault();
+  $('join-error').textContent = '';
+  $('use-suggestion').hidden = true;
+  const result = await join($('name').value);
+  if (!result.ok) {
+    $('join-error').textContent = result.error;
+    if (result.suggestion) {
+      $('use-suggestion').hidden = false;
+      $('use-suggestion').textContent = `Join as ${result.suggestion}`;
+      $('use-suggestion').onclick = () => {
+        $('name').value = result.suggestion;
+        $('join-form').requestSubmit();
+      };
     }
-    $("#msg").val(final_transcript);
-    };
+    return;
   }
+  $('join-screen').hidden = true;
+  $('chat-screen').hidden = false;
+  await openRoom(lobbyId);
+  $('text').focus();
+});
 
-  function startButton(event) {
-    if (recognizing) {
-      recognition.stop();
-      recognizing = false;
-      $("#start_button").prop("value", "Record");
-      return;
-    }
-    final_transcript = '';
-    recognition.lang = "en-GB"
-    recognition.start();
-    $("#start_button").prop("value", "Recording ... Click to stop.");
-    $("#msg").val();
+socket.on('disconnect', () => {
+  if (me) showError('Lost the connection. Reconnecting…');
+});
+
+/** The server forgets which rooms a dropped connection was in, so ask for them again. */
+socket.on('connect', async () => {
+  if (!me) return;
+  const wanted = [...joined.keys()];
+  const result = await join(me.name);
+  if (!result.ok) return showError(`${result.error} Reload the page to pick another name.`);
+  replies.clear();
+  joined.clear();
+  for (const id of wanted) await loadRoom(id);
+  if (!joined.has(currentId)) await openRoom(lobbyId);
+  render();
+  showError();
+});
+
+/* Rooms */
+async function loadRoom(id) {
+  const result = await request('joinRoom', { roomId: id });
+  if (result.ok) joined.set(id, { lines: result.messages.map((message) => ({ type: 'message', message })), unread: 0, typing: new Map() });
+  return result;
+}
+
+async function openRoom(id) {
+  if (!joined.has(id)) {
+    const result = await loadRoom(id);
+    if (!result.ok) return showError(result.error);
   }
-//end of WebSpeech
-
-/*
-Functions
-*/
-function toggleNameForm() {
-   $("#login-screen").toggle();
+  currentId = id;
+  joined.get(id).unread = 0;
+  setWhisper(null);
+  toggleSide(false);
+  showError();
+  render();
+  scrollToEnd();
 }
 
-function toggleChatWindow() {
-  $("#main-chat-screen").toggle();
+async function leave(id) {
+  const result = await request('leaveRoom', { roomId: id });
+  if (!result.ok) return showError(result.error);
+  joined.delete(id);
+  await openRoom([...joined.keys()].at(-1) ?? lobbyId);
 }
 
-// Pad n to specified size by prepending a zeros
-function zeroPad(num, size) {
-  var s = num + "";
-  while (s.length < size)
-    s = "0" + s;
-  return s;
+socket.on('rooms', (list) => {
+  rooms = list;
+  renderSide();
+  renderHeader();
+});
+
+socket.on('people', (list) => {
+  people = list;
+  renderSide();
+});
+
+socket.on('roomRemoved', async ({ roomId, name }) => {
+  const wasMine = rooms.some((room) => room.id === roomId && room.ownerId === me.id);
+  joined.delete(roomId);
+  if (currentId !== roomId) return renderSide();
+  await openRoom(lobbyId);
+  if (!wasMine) showError(`${name} was removed by the person who created it.`);
+});
+
+/* Messages */
+/** The transcript is redrawn often, so screen readers listen to this short list of new lines instead. */
+function announce(text) {
+  $('announcer').append(el('p', {}, text));
+  while ($('announcer').childElementCount > 20) $('announcer').firstChild.remove();
 }
 
-// Format the time specified in ms from 1970 into local HH:MM:SS
-function timeFormat(msTime) {
-  var d = new Date(msTime);
-  return zeroPad(d.getHours(), 2) + ":" +
-    zeroPad(d.getMinutes(), 2) + ":" +
-    zeroPad(d.getSeconds(), 2) + " ";
+function addLine(roomId, line, { unread = false } = {}) {
+  const room = joined.get(roomId);
+  if (!room) return;
+  const atEnd = isAtEnd();
+  room.lines.push(line);
+  if (roomId === currentId) {
+    if (line.type === 'message') announce(`${line.message.author}: ${line.message.text}`);
+    if (line.type === 'whisper') announce(`${line.whisper.from.name} whispers: ${line.whisper.text}`);
+    if (line.type === 'notice') announce(line.text);
+    renderTranscript();
+    if (atEnd || line.message?.authorId === me.id) scrollToEnd();
+  } else if (unread) {
+    room.unread++;
+    renderSide();
+  }
 }
 
-$(document).ready(function() {
-  //setup "global" variables first
-  var socket = io.connect("127.0.0.1:3000");
-  var myRoomID = null;
+socket.on('message', (message) => {
+  // The finished reply takes the place of the draft we were showing.
+  if (message.kind === 'agent') dropDraft((reply) => reply.roomId === message.roomId);
+  addLine(message.roomId, { type: 'message', message }, { unread: true });
+});
 
-  $("form").submit(function(event) {
+socket.on('notice', ({ roomId, text }) => addLine(roomId, { type: 'notice', text }));
+
+/** Whispers belong to no room, so they show up in whichever one you are looking at. */
+socket.on('whisper', (whisper) => {
+  if (whisper.from.id === 'agent') dropDraft((reply) => reply.whisper);
+  addLine(currentId, { type: 'whisper', whisper });
+});
+
+/* The agent */
+function dropDraft(matches) {
+  for (const reply of replies.values()) {
+    if (!matches(reply)) continue;
+    const lines = joined.get(reply.shownIn)?.lines;
+    const index = lines?.findIndex((line) => line.reply === reply) ?? -1;
+    if (index >= 0) lines.splice(index, 1);
+  }
+}
+
+socket.on('agentStart', ({ replyId, roomId, whisper }) => {
+  const reply = { id: replyId, roomId, whisper: Boolean(whisper), shownIn: roomId ?? currentId, text: '', lookups: [], startedAt: Date.now() };
+  replies.set(replyId, reply);
+  addLine(reply.shownIn, { type: 'draft', reply });
+});
+
+function updateReply(replyId, change) {
+  const reply = replies.get(replyId);
+  if (!reply) return;
+  change(reply);
+  if (reply.shownIn !== currentId) return;
+  const atEnd = isAtEnd();
+  reply.node?.isConnected ? fillDraft(reply) : renderTranscript();
+  if (atEnd) scrollToEnd();
+}
+socket.on('agentLookup', ({ replyId, text }) => updateReply(replyId, (reply) => reply.lookups.push(text)));
+socket.on('agentText', ({ replyId, text }) => updateReply(replyId, (reply) => (reply.text += text)));
+
+socket.on('agentEnd', ({ replyId, error }) => {
+  const reply = replies.get(replyId);
+  if (!reply) return;
+  dropDraft((other) => other === reply);
+  replies.delete(replyId);
+  if (error) addLine(reply.shownIn, { type: 'notice', text: error });
+  else if (reply.shownIn === currentId) renderTranscript();
+});
+
+/* Typing */
+let typingSent = false;
+let typingTimer;
+function setTyping(typing) {
+  clearTimeout(typingTimer);
+  if (typing) typingTimer = setTimeout(() => setTyping(false), 4000);
+  if (typing === typingSent) return;
+  typingSent = typing;
+  if (joined.has(currentId)) void request('typing', { roomId: currentId, typing });
+}
+
+socket.on('typing', ({ roomId, personId, name, typing }) => {
+  const room = joined.get(roomId);
+  if (!room) return;
+  if (typing) room.typing.set(personId, name);
+  else room.typing.delete(personId);
+  renderTyping();
+});
+
+/* Writing */
+function setWhisper(person) {
+  whisperTo = person;
+  $('whisper-bar').hidden = !person;
+  $('whisper-label').textContent = person ? `Whispering to ${person.name}. Only they will see it.` : '';
+  $('text').placeholder = person ? `Whisper to ${person.name}` : `Message ${currentRoom()?.name ?? 'the room'}`;
+  document.querySelector('.composer').classList.toggle('whispering', Boolean(person));
+}
+$('cancel-whisper').addEventListener('click', () => { setWhisper(null); $('text').focus(); });
+
+$('send-form').addEventListener('submit', async (event) => {
+  event.preventDefault();
+  dictation?.stop();
+  const text = $('text').value;
+  if (!text.trim()) return;
+  setTyping(false);
+  showError();
+
+  // The original w:NAME:MESSAGE shortcut still works.
+  const shortcut = text.match(/^w:([^:]+):([^]+)$/);
+  let result;
+  if (shortcut) {
+    const person = people.find(({ name }) => name.toLowerCase() === shortcut[1].trim().toLowerCase());
+    result = person
+      ? await request('whisper', { to: person.id, text: shortcut[2] })
+      : { ok: false, error: `Nobody called ${shortcut[1].trim()} is online.` };
+  } else if (whisperTo) result = await request('whisper', { to: whisperTo.id, text });
+  else result = await request('send', { roomId: currentId, text });
+
+  if (!result.ok) return showError(result.error);
+  if ($('text').value === text) $('text').value = '';
+});
+
+$('text').addEventListener('keydown', (event) => {
+  if (event.key === 'Enter' && !event.shiftKey && !event.isComposing) {
     event.preventDefault();
-  });
-
-  $("#conversation").bind("DOMSubtreeModified",function() {
-    $("#conversation").animate({
-        scrollTop: $("#conversation")[0].scrollHeight
-      });
-  });
-
-  $("#main-chat-screen").hide();
-  $("#errors").hide();
-  $("#name").focus();
-  $("#join").attr('disabled', 'disabled'); 
-  
-  if ($("#name").val() === "") {
-    $("#join").attr('disabled', 'disabled');
-  }
-
-  //enter screen
-  $("#nameForm").submit(function() {
-    var name = $("#name").val();
-    var device = "desktop";
-    if (navigator.userAgent.match(/Android|BlackBerry|iPhone|iPad|iPod|Opera Mini|IEMobile/i)) {
-      device = "mobile";
-    }
-    if (name === "" || name.length < 2) {
-      $("#errors").empty();
-      $("#errors").append("Please enter a name");
-      $("#errors").show();
-    } else {
-      socket.emit("joinserver", name, device);
-      toggleNameForm();
-      toggleChatWindow();
-      $("#msg").focus();
-    }
-  });
-
-  $("#name").keypress(function(e){
-    var name = $("#name").val();
-    if(name.length < 2) {
-      $("#join").attr('disabled', 'disabled'); 
-    } else {
-      $("#errors").empty();
-      $("#errors").hide();
-      $("#join").removeAttr('disabled');
-    }
-  });
-
-  //main chat screen
-  $("#chatForm").submit(function() {
-    var msg = $("#msg").val();
-    if (msg !== "") {
-      socket.emit("send", new Date().getTime(), msg);
-      $("#msg").val("");
-    }
-  });
-
-  //'is typing' message
-  var typing = false;
-  var timeout = undefined;
-
-  function timeoutFunction() {
-    typing = false;
-    socket.emit("typing", false);
-  }
-
-  $("#msg").keypress(function(e){
-    if (e.which !== 13) {
-      if (typing === false && myRoomID !== null && $("#msg").is(":focus")) {
-        typing = true;
-        socket.emit("typing", true);
-      } else {
-        clearTimeout(timeout);
-        timeout = setTimeout(timeoutFunction, 5000);
-      }
-    }
-  });
-
-  socket.on("isTyping", function(data) {
-    if (data.isTyping) {
-      if ($("#"+data.person+"").length === 0) {
-        $("#updates").append("<li id='"+ data.person +"'><span class='text-muted'><small><i class='fa fa-keyboard-o'></i> " + data.person + " is typing.</small></li>");
-        timeout = setTimeout(timeoutFunction, 5000);
-      }
-    } else {
-      $("#"+data.person+"").remove();
-    }
-  });
-
-
-/*
-  $("#msg").keypress(function(){
-    if ($("#msg").is(":focus")) {
-      if (myRoomID !== null) {
-        socket.emit("isTyping");
-      }
-    } else {
-      $("#keyboard").remove();
-    }
-  });
-
-  socket.on("isTyping", function(data) {
-    if (data.typing) {
-      if ($("#keyboard").length === 0)
-        $("#updates").append("<li id='keyboard'><span class='text-muted'><i class='fa fa-keyboard-o'></i>" + data.person + " is typing.</li>");
-    } else {
-      socket.emit("clearMessage");
-      $("#keyboard").remove();
-    }
-    console.log(data);
-  });
-*/
-
-  $("#showCreateRoom").click(function() {
-    $("#createRoomForm").toggle();
-  });
-
-  $("#createRoomBtn").click(function() {
-    var roomExists = false;
-    var roomName = $("#createRoomName").val();
-    socket.emit("check", roomName, function(data) {
-      roomExists = data.result;
-       if (roomExists) {
-          $("#errors").empty();
-          $("#errors").show();
-          $("#errors").append("Room <i>" + roomName + "</i> already exists");
-        } else {      
-        if (roomName.length > 0) { //also check for roomname
-          socket.emit("createRoom", roomName);
-          $("#errors").empty();
-          $("#errors").hide();
-          }
-        }
-    });
-  });
-
-  $("#rooms").on('click', '.joinRoomBtn', function() {
-    var roomName = $(this).siblings("span").text();
-    var roomID = $(this).attr("id");
-    socket.emit("joinRoom", roomID);
-  });
-
-  $("#rooms").on('click', '.removeRoomBtn', function() {
-    var roomName = $(this).siblings("span").text();
-    var roomID = $(this).attr("id");
-    socket.emit("removeRoom", roomID);
-    $("#createRoom").show();
-  }); 
-
-  $("#leave").click(function() {
-    var roomID = myRoomID;
-    socket.emit("leaveRoom", roomID);
-    $("#createRoom").show();
-  });
-
-  $("#people").on('click', '.whisper', function() {
-    var name = $(this).siblings("span").text();
-    $("#msg").val("w:"+name+":");
-    $("#msg").focus();
-  });
-/*
-  $("#whisper").change(function() {
-    var peopleOnline = [];
-    if ($("#whisper").prop('checked')) {
-      console.log("checked, going to get the peeps");
-      //peopleOnline = ["Tamas", "Steve", "George"];
-      socket.emit("getOnlinePeople", function(data) {
-        $.each(data.people, function(clientid, obj) {
-          console.log(obj.name);
-          peopleOnline.push(obj.name);
-        });
-        console.log("adding typeahead")
-        $("#msg").typeahead({
-            local: peopleOnline
-          }).each(function() {
-            if ($(this).hasClass('input-lg'))
-              $(this).prev('.tt-hint').addClass('hint-lg');
-        });
-      });
-      
-      console.log(peopleOnline);
-    } else {
-      console.log('remove typeahead');
-      $('#msg').typeahead('destroy');
-    }
-  });
-  // $( "#whisper" ).change(function() {
-  //   var peopleOnline = [];
-  //   console.log($("#whisper").prop('checked'));
-  //   if ($("#whisper").prop('checked')) {
-  //     console.log("checked, going to get the peeps");
-  //     peopleOnline = ["Tamas", "Steve", "George"];
-  //     // socket.emit("getOnlinePeople", function(data) {
-  //     //   $.each(data.people, function(clientid, obj) {
-  //     //     console.log(obj.name);
-  //     //     peopleOnline.push(obj.name);
-  //     //   });
-  //     // });
-  //     //console.log(peopleOnline);
-  //   }
-  //   $("#msg").typeahead({
-  //         local: peopleOnline
-  //       }).each(function() {
-  //         if ($(this).hasClass('input-lg'))
-  //           $(this).prev('.tt-hint').addClass('hint-lg');
-  //       });
-  // });
-*/
-
-//socket-y stuff
-socket.on("exists", function(data) {
-  $("#errors").empty();
-  $("#errors").show();
-  $("#errors").append(data.msg + " Try <strong>" + data.proposedName + "</strong>");
-    toggleNameForm();
-    toggleChatWindow();
-});
-
-socket.on("joined", function() {
-  $("#errors").hide();
-  if (navigator.geolocation) { //get lat lon of user
-    navigator.geolocation.getCurrentPosition(positionSuccess, positionError, { enableHighAccuracy: true });
-  } else {
-    $("#errors").show();
-    $("#errors").append("Your browser is ancient and it doesn't support GeoLocation.");
-  }
-  function positionError(e) {
-    console.log(e);
-  }
-
-  function positionSuccess(position) {
-    var lat = position.coords.latitude;
-    var lon = position.coords.longitude;
-    //consult the yahoo service
-    $.ajax({
-      type: "GET",
-      url: "http://query.yahooapis.com/v1/public/yql?q=select%20*%20from%20geo.placefinder%20where%20text%3D%22"+lat+"%2C"+lon+"%22%20and%20gflags%3D%22R%22&format=json",
-      dataType: "json",
-       success: function(data) {
-        socket.emit("countryUpdate", {country: data.query.results.Result.countrycode});
-      }
-    });
+    $('send-form').requestSubmit();
   }
 });
+$('text').addEventListener('input', () => {
+  // Whispers are private, and so is the fact that you are writing one.
+  const isPublic = !whisperTo && !/^w:/.test($('text').value);
+  setTyping(isPublic && $('text').value !== '');
+});
 
-socket.on("history", function(data) {
-  if (data.length !== 0) {
-    $("#msgs").append("<li><strong><span class='text-warning'>Last 10 messages:</li>");
-    $.each(data, function(data, msg) {
-      $("#msgs").append("<li><span class='text-warning'>" + msg + "</span></li>");
-    });
-  } else {
-    $("#msgs").append("<li><strong><span class='text-warning'>No past messages in this room.</li>");
+const dictation = createDictation({
+  onText: (text) => ($('text').value = text),
+  onError: showError,
+  onStateChange: (listening) => {
+    $('dictate').textContent = listening ? 'Stop dictating' : 'Dictate';
+    $('dictate').setAttribute('aria-pressed', String(listening));
+  },
+});
+$('dictate').hidden = !dictation;
+$('dictate').addEventListener('click', () => dictation.toggle($('text').value));
+
+/* Dialogs and the side panel */
+$('new-room').addEventListener('click', () => {
+  $('room-error').textContent = '';
+  $('room-form').reset();
+  $('room-dialog').showModal();
+});
+$('cancel-room').addEventListener('click', () => $('room-dialog').close());
+$('room-form').addEventListener('submit', async (event) => {
+  event.preventDefault();
+  const result = await request('createRoom', { name: $('new-room-name').value });
+  if (!result.ok) return ($('room-error').textContent = result.error);
+  $('room-dialog').close();
+  await openRoom(result.roomId);
+  $('text').focus();
+});
+
+$('leave-room').addEventListener('click', () => leave(currentId));
+$('remove-room').addEventListener('click', () => {
+  $('remove-title').textContent = `Remove ${currentRoom().name}?`;
+  $('remove-dialog').showModal();
+});
+$('cancel-remove').addEventListener('click', () => $('remove-dialog').close());
+$('remove-form').addEventListener('submit', async (event) => {
+  event.preventDefault();
+  $('remove-dialog').close();
+  const result = await request('removeRoom', { roomId: currentId });
+  if (!result.ok) showError(result.error);
+});
+
+function toggleSide(open) {
+  $('chat-screen').classList.toggle('side-open', open);
+  $('show-side').setAttribute('aria-expanded', String(open));
+  $('show-side').textContent = open ? 'Back to messages' : 'Rooms and people';
+}
+$('show-side').addEventListener('click', () => toggleSide(!$('chat-screen').classList.contains('side-open')));
+
+/* Rendering */
+function render() {
+  renderSide();
+  renderHeader();
+  renderTranscript();
+  renderTyping();
+}
+
+function renderHeader() {
+  const room = currentRoom();
+  if (!room || !me) return;
+  $('room-name').textContent = room.name;
+  document.title = `${room.name} | Advanced chat`;
+  $('leave-room').hidden = room.id === lobbyId;
+  $('remove-room').hidden = room.ownerId !== me.id;
+  if (!whisperTo) $('text').placeholder = `Message ${room.name}`;
+}
+
+function renderSide() {
+  if (!me) return;
+  $('rooms').replaceChildren(
+    ...rooms.map((room) => {
+      const unread = joined.get(room.id)?.unread ?? 0;
+      const count = unread
+        ? el('span', { className: 'count unread' }, `${unread} new`)
+        : el('span', { className: 'count' }, room.people.length ? `${room.people.length} here` : 'empty');
+      const button = el('button', { className: 'room-link', onclick: () => openRoom(room.id) }, el('span', {}, room.name), count);
+      if (room.id === currentId) button.setAttribute('aria-current', 'true');
+      return el('li', {}, button);
+    }),
+  );
+  $('people').replaceChildren(
+    ...people.map((person) => {
+      const details = [];
+      if (person.kind === 'agent') details.push('AI agent');
+      else if (person.id === me.id) details.push('you');
+      if (person.timeZone && person.timeZone !== timeZone) details.push(`${clock(Date.now(), person.timeZone)} there`);
+      if (person.mobile) details.push('on a phone');
+      const info = el('div', {}, el('b', {}, person.name), details.length ? el('small', {}, details.join(', ')) : null);
+      const whisper = el('button', { className: 'quiet', onclick: () => { setWhisper(person); toggleSide(false); $('text').focus(); } }, 'Whisper');
+      whisper.setAttribute('aria-label', `Whisper to ${person.name}`);
+      return el('li', { className: `person ${person.kind}` }, info, person.id === me.id ? null : whisper);
+    }),
+  );
+}
+
+/** Marks @Pip in a message without ever building HTML from it. */
+function withMentions(text) {
+  if (!agentName) return [text];
+  const escaped = agentName.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  return text
+    .split(new RegExp(`((?<![\\p{L}\\p{N}_])@${escaped}(?![\\p{L}\\p{N}_]))`, 'iu'))
+    .map((part, index) => (index % 2 ? el('span', { className: 'mention' }, part) : part));
+}
+
+const sentence = (parts) => {
+  const text = new Intl.ListFormat('en-GB', { type: 'conjunction' }).format(parts);
+  return `${text[0].toUpperCase()}${text.slice(1)}.`;
+};
+
+function lineNode(kind, who, sentAt, isNew, ...body) {
+  const time = el('time', { dateTime: new Date(sentAt).toISOString() }, clock(sentAt));
+  return el('div', { className: `line ${kind}${isNew ? ' new-speaker' : ''}` }, el('div', { className: 'who' }, isNew ? who : ''), ...body, time);
+}
+
+function fillDraft(reply) {
+  const status = reply.lookups.length ? sentence(reply.lookups) : reply.text ? '' : 'Reading the conversation…';
+  reply.node.replaceChildren(
+    el('div', { className: 'who' }, agentName),
+    el('div', {}, reply.text ? el('div', { className: 'said' }, reply.text) : null, status ? el('div', { className: 'direction' }, status) : null),
+    el('time', {}, clock(reply.startedAt)),
+    el('button', { className: 'quiet stop', onclick: () => request('stopAgent', { replyId: reply.id }) }, `Stop ${agentName}`),
+  );
+}
+
+function renderTranscript() {
+  const lines = joined.get(currentId)?.lines ?? [];
+  const nodes = [];
+  if (!lines.some((line) => line.type !== 'notice')) {
+    nodes.push(el('p', { className: 'empty' }, agentName ? `No messages yet. Say hello, or write @${agentName} and a question to bring the agent in.` : 'No messages yet. Say hello.'));
   }
-});
-
-  socket.on("update", function(msg) {
-    $("#msgs").append("<li>" + msg + "</li>");
-  });
-
-  socket.on("update-people", function(data){
-    //var peopleOnline = [];
-    $("#people").empty();
-    $('#people').append("<li class=\"list-group-item active\">People online <span class=\"badge\">"+data.count+"</span></li>");
-    $.each(data.people, function(a, obj) {
-      if (!("country" in obj)) {
-        html = "";
-      } else {
-        html = "<img class=\"flag flag-"+obj.country+"\"/>";
-      }
-      $('#people').append("<li class=\"list-group-item\"><span>" + obj.name + "</span> <i class=\"fa fa-"+obj.device+"\"></i> " + html + " <a href=\"#\" class=\"whisper btn btn-xs\">whisper</a></li>");
-      //peopleOnline.push(obj.name);
-    });
-
-    /*var whisper = $("#whisper").prop('checked');
-    if (whisper) {
-      $("#msg").typeahead({
-          local: peopleOnline
-      }).each(function() {
-         if ($(this).hasClass('input-lg'))
-              $(this).prev('.tt-hint').addClass('hint-lg');
-      });
-    }*/
-  });
-
-  socket.on("chat", function(msTime, person, msg) {
-    $("#msgs").append("<li><strong><span class='text-success'>" + timeFormat(msTime) + person.name + "</span></strong>: " + msg + "</li>");
-    //clear typing field
-     $("#"+person.name+"").remove();
-     clearTimeout(timeout);
-     timeout = setTimeout(timeoutFunction, 0);
-  });
-
-  socket.on("whisper", function(msTime, person, msg) {
-    if (person.name === "You") {
-      s = "whisper"
+  let speaker = null;
+  for (const line of lines) {
+    if (line.type === 'message') {
+      const { message } = line;
+      const isNew = speaker !== message.authorId;
+      speaker = message.authorId;
+      nodes.push(
+        lineNode(message.kind, message.author, message.sentAt, isNew,
+          el('div', {},
+            el('div', { className: 'said' }, ...withMentions(message.text)),
+            message.lookups.length ? el('div', { className: 'direction' }, sentence(message.lookups)) : null)),
+      );
+    } else if (line.type === 'whisper') {
+      const { from, to, text, sentAt } = line.whisper;
+      speaker = null;
+      const who = from.id === me.id ? `You, to ${to.name}` : `${from.name}, to you`;
+      nodes.push(lineNode('whisper', who, sentAt, true, el('div', {}, el('div', { className: 'said' }, text), el('div', { className: 'direction' }, 'Whispered'))));
+    } else if (line.type === 'draft') {
+      speaker = null;
+      line.reply.node = el('div', { className: 'line agent new-speaker' });
+      fillDraft(line.reply);
+      nodes.push(line.reply.node);
     } else {
-      s = "whispers"
+      speaker = null;
+      nodes.push(el('div', { className: 'line new-speaker' }, el('div', { className: 'direction' }, line.text)));
     }
-    $("#msgs").append("<li><strong><span class='text-muted'>" + timeFormat(msTime) + person.name + "</span></strong> "+s+": " + msg + "</li>");
-  });
+  }
+  $('transcript').replaceChildren(...nodes);
+}
 
-  socket.on("roomList", function(data) {
-    $("#rooms").text("");
-    $("#rooms").append("<li class=\"list-group-item active\">List of rooms <span class=\"badge\">"+data.count+"</span></li>");
-     if (!jQuery.isEmptyObject(data.rooms)) { 
-      $.each(data.rooms, function(id, room) {
-        var html = "<button id="+id+" class='joinRoomBtn btn btn-default btn-xs' >Join</button>" + " " + "<button id="+id+" class='removeRoomBtn btn btn-default btn-xs'>Remove</button>";
-        $('#rooms').append("<li id="+id+" class=\"list-group-item\"><span>" + room.name + "</span> " + html + "</li>");
-      });
-    } else {
-      $("#rooms").append("<li class=\"list-group-item\">There are no rooms yet.</li>");
-    }
-  });
+function renderTyping() {
+  const names = [...(joined.get(currentId)?.typing.values() ?? [])];
+  $('typing').textContent = names.length
+    ? `${new Intl.ListFormat('en-GB').format(names)} ${names.length === 1 ? 'is' : 'are'} typing…`
+    : '';
+}
 
-  socket.on("sendRoomID", function(data) {
-    myRoomID = data.id;
-  });
+const isAtEnd = () => $('transcript').scrollHeight - $('transcript').scrollTop - $('transcript').clientHeight < 80;
 
-  socket.on("disconnect", function(){
-    $("#msgs").append("<li><strong><span class='text-warning'>The server is not available</span></strong></li>");
-    $("#msg").attr("disabled", "disabled");
-    $("#send").attr("disabled", "disabled");
-  });
+const scrollToEnd = () => ($('transcript').scrollTop = $('transcript').scrollHeight);
 
-});
+// A phone keyboard or a longer draft shrinks the transcript. Keep the newest message in view.
+let wasAtEnd = true;
+$('transcript').addEventListener('scroll', () => (wasAtEnd = isAtEnd()));
+new ResizeObserver(() => { if (wasAtEnd) scrollToEnd(); }).observe($('transcript'));
+
+// Keep the clocks beside people's names right.
+setInterval(renderSide, 30_000);

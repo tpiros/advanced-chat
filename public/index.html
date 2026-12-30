@@ -1,84 +1,95 @@
-<!DOCTYPE html>
+<!doctype html>
 <html lang="en">
-<head>
-  <title>Chat 2.0</title>
-  <link rel="stylesheet" type="text/css" href="components/bootstrap/dist/css/bootstrap.css">
-  <link rel="stylesheet" href="components/font-awesome/css/font-awesome.css">
-  <link rel="stylesheet" href="css/flags.css">
-  <link rel="stylesheet" href="css/app.css">
-</head>
-<body>
-  <div class="main col-md-6 col-md-offset-3">
-    <div class="alert alert-danger" id="errors"></div>
-    <div id="login-screen">
-      <p class="lead">Chat application - using node.js and socket.io</p>
-      <p>Please enter your name below and click 'Join' or hit the 'Enter' key.</p>
-        <form class="form-inline" id="nameForm">
-          <div class="form-group">
-            <input type="text" class="form-control input-lg" placeholder="Your name" id="name">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <meta name="color-scheme" content="light dark" />
+    <title>Advanced chat</title>
+    <link rel="icon" href="/favicon.svg" type="image/svg+xml" />
+    <link rel="stylesheet" href="/font/wght.css" />
+    <link rel="stylesheet" href="/font/wght-italic.css" />
+    <link rel="stylesheet" href="/css/app.css" />
+    <script type="module" src="/js/client.js"></script>
+  </head>
+  <body>
+    <main id="join-screen" class="join">
+      <form id="join-form" class="join-form">
+        <h1>What should people call you?</h1>
+        <label for="name">Your name</label>
+        <div class="field-row">
+          <input id="name" maxlength="24" autocomplete="nickname" required />
+          <button class="primary">Join the chat</button>
+        </div>
+        <p id="join-error" class="error" role="alert"></p>
+        <button id="use-suggestion" type="button" class="quiet" hidden></button>
+      </form>
+    </main>
+
+    <div id="chat-screen" class="chat" hidden>
+      <aside id="side" class="side" aria-label="Rooms and people">
+        <section>
+          <div class="side-heading">
+            <h2>Rooms</h2>
+            <button id="new-room" class="quiet">Create room</button>
           </div>
-          <input type="submit" name="join" id="join" value="Join" class="btn btn-primary btn-lg">
-        </form>
-      </div>
+          <ul id="rooms"></ul>
+        </section>
+        <section>
+          <div class="side-heading"><h2>People online</h2></div>
+          <ul id="people"></ul>
+        </section>
+      </aside>
+
+      <main class="room">
+        <header class="room-header">
+          <button id="show-side" class="quiet narrow-only" aria-expanded="false" aria-controls="side">Rooms and people</button>
+          <h1 id="room-name"></h1>
+          <button id="leave-room" class="quiet">Leave room</button>
+          <button id="remove-room" class="quiet">Remove room</button>
+        </header>
+
+        <div id="transcript" class="transcript" tabindex="0" role="region" aria-label="Messages"></div>
+        <div id="announcer" class="visually-hidden" role="log"></div>
+
+        <footer class="composer">
+          <p id="typing" class="typing" aria-live="polite"></p>
+          <p id="send-error" class="error" role="alert"></p>
+          <div id="whisper-bar" class="whisper-bar" hidden>
+            <span id="whisper-label"></span>
+            <button id="cancel-whisper" type="button" class="quiet">Back to the room</button>
+          </div>
+          <form id="send-form" class="field-row">
+            <label for="text" class="visually-hidden">Message</label>
+            <textarea id="text" rows="1" maxlength="2000"></textarea>
+            <button id="dictate" type="button" class="quiet" aria-pressed="false" hidden>Dictate</button>
+            <button class="primary">Send</button>
+          </form>
+        </footer>
+      </main>
     </div>
 
-    <div class="row" id="main-chat-screen">
-      <div class="col-md-3">
-        <ul id="rooms" class="list-group"></ul>
-        <ul id="people" class="list-group"></ul>
-      </div>
-      <div class="col-md-6">
-        <div id="conversation">
-          <ul id="msgs" class="list-unstyled"></ul>
+    <dialog id="room-dialog" aria-labelledby="room-dialog-title">
+      <form id="room-form">
+        <h2 id="room-dialog-title">Create a room</h2>
+        <label for="new-room-name">Room name</label>
+        <input id="new-room-name" maxlength="40" required autocomplete="off" />
+        <p id="room-error" class="error" role="alert"></p>
+        <div class="dialog-actions">
+          <button type="button" id="cancel-room" class="quiet">Cancel</button>
+          <button class="primary">Create room</button>
         </div>
-        <form id="chatForm" class="form-inline">
-          <div class="form-group">
-            <input type="text" class="form-control input-lg" placeholder="Your message" id="msg">
-          </div>
-          <input type="submit" name="send" id="send" value="Send" class="btn btn-success btn-lg">
-          <input type="button" name="start_button" id="start_button" value="Record" onclick="startButton(event)" class="btn btn-info btn-lg">
-          <div class="btn-group">
-            <button type="button" class="btn btn-lg btn-info dropdown-toggle" data-toggle="dropdown" >
-              Actions <span class="caret"></span>
-            </button>
-            <ul class="dropdown-menu" role="menu">
-              <li><a href="#" name="createRoom" data-toggle="modal" data-target="#roomModal">Create room</a></li>
-              <li><a href="#" name="leave" id="leave">Leave current room</a></li>
-              <!--<li><a href="#" name="disconnect" id="disconnect">Disconnect from chat</a></li>-->
-            </ul>
-          </div>
-        </form>
-      </div>
-       <div class="col-md-2">
-        <ul class="list-unstyled" id="updates"></ul>
-      </div>
-    </div>
-  </div>
+      </form>
+    </dialog>
 
-  <!-- Modal start -->
-  <div class="modal fade" id="roomModal" tabindex="-1" role="dialog" aria-labelledby="createRoomLabel" aria-hidden="true">
-    <div class="modal-dialog">
-      <div class="modal-content">
-        <div class="modal-header">
-          <button type="button" class="close" data-dismiss="modal" aria-hidden="true">&times;</button>
-          <h4 class="modal-title" id="createRoomLabel">Create room</h4>
+    <dialog id="remove-dialog" aria-labelledby="remove-title">
+      <form id="remove-form">
+        <h2 id="remove-title"></h2>
+        <p>Its messages are deleted for everyone.</p>
+        <div class="dialog-actions">
+          <button type="button" id="cancel-remove" class="quiet">Keep it</button>
+          <button class="primary">Remove room</button>
         </div>
-        <div class="modal-body">
-          You can create a chat room here. Names have to be unique.
-          <form class="form-inline" id="createRoomForm"><input type="text" class="form-control input-lg"  placeholder="Room name" id="createRoomName"></form>
-        </div>
-        <div class="modal-footer">
-          <button type="button" class="btn btn-lg btn-default" data-dismiss="modal">Close</button>
-          <button data-dismiss="modal" id="createRoomBtn" class="btn btn-success btn-lg">Create room</button>
-        </div>
-      </div>
-    </div>
-  </div>
-  <!-- Modal end -->
-
-  <script src="components/jquery/dist/jquery.js"></script>
-  <script src="components/bootstrap/dist/js/bootstrap.js"></script>
-  <script src="/socket.io/socket.io.js"></script>  
-  <script src="js/client.js"></script>
-</body>
+      </form>
+    </dialog>
+  </body>
 </html>
