@@ -4,7 +4,7 @@ A chat server with rooms, whispers and an AI agent that sits in the room like an
 
 It's Node.js, Socket.IO 4, Express 5 and SQLite. The server is TypeScript that Node runs directly and the browser code is plain JavaScript, so there's no build step.
 
-> I first wrote this in 2013. The version that people starred and forked is on the [`legacy-2014`](https://github.com/tpiros/advanced-chat/tree/legacy-2014) branch. See [what changed](#what-changed-since-2014).
+> I first wrote this in 2013. The version that people starred and forked is [still here](https://github.com/tpiros/advanced-chat/tree/8ff534ba1476fdf70418b0421c5aa8ea1a786238), as it was. See [what changed](#what-changed-since-2014).
 
 ## Run it
 
